@@ -1,0 +1,72 @@
+name: arrow-json-backtrace
+on: [push, workflow_dispatch]
+
+jobs:
+  backtrace:
+    name: macos-15-intel (ARROW_USER_SIMD_LEVEL=${{ matrix.simd }})
+    runs-on: macos-15-intel
+    strategy:
+      fail-fast: false
+      matrix:
+        simd: [default, NONE]
+    steps:
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          use-public-rspm: true
+
+      - name: CPU info
+        run: |
+          sysctl -n machdep.cpu.brand_string
+          sysctl machdep.cpu.features machdep.cpu.leaf7_features
+          sysctl hw.optional | grep -E 'avx|sse|bmi' || true
+
+      - name: Install arrow release (pulls in dependencies)
+        run: Rscript -e 'install.packages("arrow", repos = "https://cloud.r-project.org")'
+
+      - name: Install arrow devel from source with nightly libarrow (same as r-universe)
+        env:
+          ARROW_GCS: "OFF"
+          ARROW_R_DEV: "TRUE"
+          LIBARROW_BINARY: "true"
+          LIBARROW_MINIMAL: "false"
+        run: |
+          curl -fsSL -o arrow.tar.gz https://fastverse.r-universe.dev/src/contrib/arrow_26.0.1.9000.tar.gz
+          R CMD INSTALL arrow.tar.gz 2>&1 | tail -40
+
+      - name: Write reproducer
+        run: |
+          cat > repro.R <<'EOF'
+          library(arrow)
+          print(packageVersion("arrow"))
+          print(arrow_info()$runtime_info)
+          print(Sys.getenv("ARROW_USER_SIMD_LEVEL"))
+          tf <- tempfile()
+          writeLines('
+              { "hello": 3.5, "world": false, "yo": "thing" }
+              { "hello": 3.25, "world": null }
+              { "hello": 0.0, "world": true, "yo": null }
+            ', tf, useBytes = TRUE)
+          print(read_json_arrow(tf))
+          print(read_json_arrow(I(c('{"x": 1, "y": 2}', '{"x": 3, "y": 4}'))))
+          cat("NO CRASH\n")
+          EOF
+
+      - name: Run reproducer under lldb
+        run: |
+          if [ "${{ matrix.simd }}" != "default" ]; then
+            export ARROW_USER_SIMD_LEVEL=${{ matrix.simd }}
+          fi
+          # CRAN's R is signed with the hardened runtime, which blocks lldb from attaching.
+          sudo codesign --force --sign - "$(R RHOME)/bin/exec/R"
+          cat > cmds.lldb <<'EOF2'
+          breakpoint set -E c++ -O std::bad_alloc
+          run
+          thread backtrace
+          frame select 0
+          continue
+          EOF2
+          cat > crash.lldb <<'EOF2'
+          thread backtrace all
+          quit
+          EOF2
+          R -d lldb --debugger-args="-b -s cmds.lldb -K crash.lldb" --vanilla -f repro.R
