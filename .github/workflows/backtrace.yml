@@ -5,6 +5,7 @@ jobs:
   backtrace:
     name: macos-15-intel (ARROW_USER_SIMD_LEVEL=${{ matrix.simd }})
     runs-on: macos-15-intel
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -31,7 +32,7 @@ jobs:
           LIBARROW_MINIMAL: "false"
         run: |
           curl -fsSL -o arrow.tar.gz https://fastverse.r-universe.dev/src/contrib/arrow_26.0.1.9000.tar.gz
-          R CMD INSTALL arrow.tar.gz 2>&1 | tail -40
+          R CMD INSTALL arrow.tar.gz 2>&1 | grep -E '^\*\*\*|libarrow|ERROR|DONE'
 
       - name: Write reproducer
         run: |
@@ -52,6 +53,7 @@ jobs:
           EOF
 
       - name: Run reproducer under lldb
+        timeout-minutes: 10
         run: |
           if [ "${{ matrix.simd }}" != "default" ]; then
             export ARROW_USER_SIMD_LEVEL=${{ matrix.simd }}
@@ -60,7 +62,7 @@ jobs:
           sudo codesign --force --sign - "$(R RHOME)/bin/exec/R"
           cat > cmds.lldb <<'EOF2'
           breakpoint set -E c++ -O std::bad_alloc
-          run
+          run --vanilla -f repro.R
           thread backtrace
           frame select 0
           continue
@@ -69,4 +71,4 @@ jobs:
           thread backtrace all
           quit
           EOF2
-          R -d lldb --debugger-args="-b -s cmds.lldb -K crash.lldb" --vanilla -f repro.R
+          R -d lldb --debugger-args="-b -s cmds.lldb -K crash.lldb" < /dev/null
